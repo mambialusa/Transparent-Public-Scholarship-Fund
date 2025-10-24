@@ -7,10 +7,16 @@
 (define-constant err-already-exists (err u105))
 (define-constant err-invalid-status (err u106))
 (define-constant err-application-closed (err u107))
+(define-constant err-voting-closed (err u108))
+(define-constant err-already-voted (err u109))
+(define-constant err-insufficient-voting-power (err u110))
+(define-constant err-voting-period-active (err u111))
 
 (define-data-var next-scholarship-id uint u1)
 (define-data-var next-application-id uint u1)
 (define-data-var total-fund-balance uint u0)
+(define-data-var voting-duration uint u144)
+(define-data-var minimum-voting-power uint u1000000)
 
 (define-map scholarships
     uint
@@ -69,6 +75,33 @@
     bool
 )
 
+(define-map donor-contributions
+    principal
+    uint
+)
+
+(define-map application-votes
+    uint
+    {
+        votes-for: uint,
+        votes-against: uint,
+        voting-ends: uint,
+        voting-started: bool,
+    }
+)
+
+(define-map user-votes
+    {
+        application-id: uint,
+        voter: principal,
+    }
+    {
+        vote-weight: uint,
+        vote-direction: bool,
+        voted-at: uint,
+    }
+)
+
 (define-public (initialize)
     (begin
         (asserts! (is-eq tx-sender contract-owner) err-owner-only)
@@ -98,6 +131,11 @@
     (begin
         (asserts! (> amount u0) err-invalid-amount)
         (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (let ((current-contribution (default-to u0 (map-get? donor-contributions tx-sender))))
+            (map-set donor-contributions tx-sender
+                (+ current-contribution amount)
+            )
+        )
         (var-set total-fund-balance (+ (var-get total-fund-balance) amount))
         (ok amount)
     )
@@ -267,6 +305,147 @@
     )
 )
 
+(define-public (start-voting (application-id uint))
+    (let (
+            (application (unwrap! (map-get? applications application-id) err-not-found))
+            (current-block burn-block-height)
+            (voting-end (+ current-block (var-get voting-duration)))
+        )
+        (asserts! (default-to false (map-get? reviewers tx-sender))
+            err-unauthorized
+        )
+        (asserts! (is-eq (get status application) "pending") err-invalid-status)
+        (asserts! (is-none (map-get? application-votes application-id))
+            err-already-exists
+        )
+
+        (map-set application-votes application-id {
+            votes-for: u0,
+            votes-against: u0,
+            voting-ends: voting-end,
+            voting-started: true,
+        })
+
+        (ok voting-end)
+    )
+)
+
+(define-public (vote-on-application
+        (application-id uint)
+        (vote-for bool)
+    )
+    (let (
+            (application (unwrap! (map-get? applications application-id) err-not-found))
+            (voting-info (unwrap! (map-get? application-votes application-id) err-not-found))
+            (current-block burn-block-height)
+            (voter-contribution (default-to u0 (map-get? donor-contributions tx-sender)))
+            (vote-weight (/ voter-contribution u1000000))
+        )
+        (asserts! (get voting-started voting-info) err-voting-closed)
+        (asserts! (< current-block (get voting-ends voting-info))
+            err-voting-closed
+        )
+        (asserts! (>= voter-contribution (var-get minimum-voting-power))
+            err-insufficient-voting-power
+        )
+        (asserts!
+            (is-none (map-get? user-votes {
+                application-id: application-id,
+                voter: tx-sender,
+            }))
+            err-already-voted
+        )
+
+        (map-set user-votes {
+            application-id: application-id,
+            voter: tx-sender,
+        } {
+            vote-weight: vote-weight,
+            vote-direction: vote-for,
+            voted-at: current-block,
+        })
+
+        (if vote-for
+            (map-set application-votes application-id
+                (merge voting-info { votes-for: (+ (get votes-for voting-info) vote-weight) })
+            )
+            (map-set application-votes application-id
+                (merge voting-info { votes-against: (+ (get votes-against voting-info) vote-weight) })
+            )
+        )
+
+        (ok vote-weight)
+    )
+)
+
+(define-public (finalize-vote (application-id uint))
+    (let (
+            (application (unwrap! (map-get? applications application-id) err-not-found))
+            (voting-info (unwrap! (map-get? application-votes application-id) err-not-found))
+            (current-block burn-block-height)
+            (scholarship-id (get scholarship-id application))
+            (scholarship (unwrap! (map-get? scholarships scholarship-id) err-not-found))
+            (votes-for (get votes-for voting-info))
+            (votes-against (get votes-against voting-info))
+        )
+        (asserts! (default-to false (map-get? reviewers tx-sender))
+            err-unauthorized
+        )
+        (asserts! (>= current-block (get voting-ends voting-info))
+            err-voting-period-active
+        )
+        (asserts! (is-eq (get status application) "pending") err-invalid-status)
+
+        (if (> votes-for votes-against)
+            (begin
+                (asserts!
+                    (< (get current-recipients scholarship)
+                        (get max-recipients scholarship)
+                    )
+                    err-invalid-amount
+                )
+
+                (map-set applications application-id
+                    (merge application {
+                        status: "approved",
+                        reviewed-at: (some current-block),
+                    })
+                )
+
+                (map-set scholarships scholarship-id
+                    (merge scholarship { current-recipients: (+ (get current-recipients scholarship) u1) })
+                )
+
+                (map-set scholarship-recipients {
+                    scholarship-id: scholarship-id,
+                    recipient: (get applicant application),
+                } {
+                    amount-awarded: (get amount scholarship),
+                    awarded-at: current-block,
+                })
+
+                (try! (as-contract (stx-transfer? (get amount scholarship) tx-sender
+                    (get applicant application)
+                )))
+                (var-set total-fund-balance
+                    (- (var-get total-fund-balance) (get amount scholarship))
+                )
+
+                (ok true)
+            )
+            (begin
+                (map-set applications application-id
+                    (merge application {
+                        status: "rejected",
+                        reviewed-at: (some current-block),
+                    })
+                )
+                (ok false)
+            )
+        )
+    )
+)
+
 (define-read-only (get-scholarship (scholarship-id uint))
     (map-get? scholarships scholarship-id)
 )
@@ -313,4 +492,41 @@
 
 (define-read-only (get-next-application-id)
     (var-get next-application-id)
+)
+
+(define-read-only (get-voting-power (user principal))
+    (let ((contribution (default-to u0 (map-get? donor-contributions user))))
+        (/ contribution u1000000)
+    )
+)
+
+(define-read-only (is-eligible-voter (user principal))
+    (let ((contribution (default-to u0 (map-get? donor-contributions user))))
+        (>= contribution (var-get minimum-voting-power))
+    )
+)
+
+(define-read-only (get-vote-results (application-id uint))
+    (map-get? application-votes application-id)
+)
+
+(define-read-only (get-user-vote
+        (application-id uint)
+        (user principal)
+    )
+    (map-get? user-votes {
+        application-id: application-id,
+        voter: user,
+    })
+)
+
+(define-read-only (get-donor-contribution (user principal))
+    (default-to u0 (map-get? donor-contributions user))
+)
+
+(define-read-only (get-voting-settings)
+    {
+        voting-duration: (var-get voting-duration),
+        minimum-voting-power: (var-get minimum-voting-power),
+    }
 )
