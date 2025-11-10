@@ -11,12 +11,16 @@
 (define-constant err-already-voted (err u109))
 (define-constant err-insufficient-voting-power (err u110))
 (define-constant err-voting-period-active (err u111))
+(define-constant err-not-recurring (err u112))
+(define-constant err-disbursement-not-ready (err u113))
+(define-constant err-all-disbursed (err u114))
 
 (define-data-var next-scholarship-id uint u1)
 (define-data-var next-application-id uint u1)
 (define-data-var total-fund-balance uint u0)
 (define-data-var voting-duration uint u144)
 (define-data-var minimum-voting-power uint u1000000)
+(define-data-var next-recurring-id uint u1)
 
 (define-map scholarships
     uint
@@ -100,6 +104,27 @@
         vote-direction: bool,
         voted-at: uint,
     }
+)
+
+(define-map recurring-scholarships
+    uint
+    {
+        recipient: principal,
+        total-amount: uint,
+        amount-per-period: uint,
+        period-length: uint,
+        total-periods: uint,
+        periods-disbursed: uint,
+        start-block: uint,
+        last-disbursed-block: uint,
+        scholarship-id: uint,
+        active: bool,
+    }
+)
+
+(define-map recipient-recurring-ids
+    principal
+    (list 20 uint)
 )
 
 (define-public (initialize)
@@ -529,4 +554,129 @@
         voting-duration: (var-get voting-duration),
         minimum-voting-power: (var-get minimum-voting-power),
     }
+)
+
+(define-public (create-recurring-scholarship
+        (recipient principal)
+        (scholarship-id uint)
+        (total-amount uint)
+        (period-length uint)
+        (total-periods uint)
+    )
+    (let (
+            (recurring-id (var-get next-recurring-id))
+            (scholarship (unwrap! (map-get? scholarships scholarship-id) err-not-found))
+            (current-block burn-block-height)
+            (amount-per-period (/ total-amount total-periods))
+        )
+        (asserts! (default-to false (map-get? reviewers tx-sender))
+            err-unauthorized
+        )
+        (asserts! (> total-amount u0) err-invalid-amount)
+        (asserts! (> period-length u0) err-invalid-amount)
+        (asserts! (> total-periods u0) err-invalid-amount)
+        (asserts! (>= (var-get total-fund-balance) total-amount)
+            err-insufficient-funds
+        )
+
+        (map-set recurring-scholarships recurring-id {
+            recipient: recipient,
+            total-amount: total-amount,
+            amount-per-period: amount-per-period,
+            period-length: period-length,
+            total-periods: total-periods,
+            periods-disbursed: u0,
+            start-block: current-block,
+            last-disbursed-block: current-block,
+            scholarship-id: scholarship-id,
+            active: true,
+        })
+
+        (let ((current-ids (default-to (list) (map-get? recipient-recurring-ids recipient))))
+            (map-set recipient-recurring-ids recipient
+                (unwrap! (as-max-len? (append current-ids recurring-id) u20)
+                    err-invalid-amount
+                ))
+        )
+
+        (var-set next-recurring-id (+ recurring-id u1))
+        (ok recurring-id)
+    )
+)
+
+(define-public (disburse-next-payment (recurring-id uint))
+    (let (
+            (recurring (unwrap! (map-get? recurring-scholarships recurring-id) err-not-found))
+            (current-block burn-block-height)
+            (blocks-since-last (- current-block (get last-disbursed-block recurring)))
+        )
+        (asserts! (get active recurring) err-not-recurring)
+        (asserts!
+            (< (get periods-disbursed recurring) (get total-periods recurring))
+            err-all-disbursed
+        )
+        (asserts! (>= blocks-since-last (get period-length recurring))
+            err-disbursement-not-ready
+        )
+        (asserts!
+            (>= (var-get total-fund-balance) (get amount-per-period recurring))
+            err-insufficient-funds
+        )
+
+        (try! (as-contract (stx-transfer? (get amount-per-period recurring) tx-sender
+            (get recipient recurring)
+        )))
+
+        (let ((new-periods-disbursed (+ (get periods-disbursed recurring) u1)))
+            (map-set recurring-scholarships recurring-id
+                (merge recurring {
+                    periods-disbursed: new-periods-disbursed,
+                    last-disbursed-block: current-block,
+                    active: (< new-periods-disbursed (get total-periods recurring)),
+                })
+            )
+        )
+
+        (var-set total-fund-balance
+            (- (var-get total-fund-balance) (get amount-per-period recurring))
+        )
+
+        (ok (get amount-per-period recurring))
+    )
+)
+
+(define-public (cancel-recurring-scholarship (recurring-id uint))
+    (let ((recurring (unwrap! (map-get? recurring-scholarships recurring-id) err-not-found)))
+        (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+        (map-set recurring-scholarships recurring-id
+            (merge recurring { active: false })
+        )
+        (ok true)
+    )
+)
+
+(define-read-only (get-recurring-scholarship (recurring-id uint))
+    (map-get? recurring-scholarships recurring-id)
+)
+
+(define-read-only (get-recipient-recurring-scholarships (recipient principal))
+    (map-get? recipient-recurring-ids recipient)
+)
+
+(define-read-only (is-disbursement-ready (recurring-id uint))
+    (match (map-get? recurring-scholarships recurring-id)
+        recurring-data (let (
+                (current-block burn-block-height)
+                (blocks-since-last (- current-block (get last-disbursed-block recurring-data)))
+            )
+            (and
+                (get active recurring-data)
+                (< (get periods-disbursed recurring-data)
+                    (get total-periods recurring-data)
+                )
+                (>= blocks-since-last (get period-length recurring-data))
+            )
+        )
+        false
+    )
 )
